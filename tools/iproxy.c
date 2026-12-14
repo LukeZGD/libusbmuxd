@@ -47,6 +47,13 @@ typedef unsigned int socklen_t;
 #include <signal.h>
 #endif
 
+/* avoid -Wsign-compare: FD_SET compares against SOCKET (unsigned) on Windows */
+#ifdef _WIN32
+#define FD_SET_FD(fd, set) FD_SET((SOCKET)(fd), (set))
+#else
+#define FD_SET_FD(fd, set) FD_SET((fd), (set))
+#endif
+
 #include <getopt.h>
 #include <libimobiledevice-glue/socket.h>
 #include <libimobiledevice-glue/thread.h>
@@ -131,23 +138,14 @@ static void *acceptor_thread(void *arg)
 		struct sockaddr_storage saddr_storage;
 		struct sockaddr* saddr = (struct sockaddr*)&saddr_storage;
 
-		if (dev->conn_data[1] == 0x02) { // AF_INET
-			saddr->sa_family = AF_INET;
-			memcpy(&saddr->sa_data[0], (uint8_t*)dev->conn_data+2, 14);
-		}
-		else if (dev->conn_data[1] == 0x1E) { //AF_INET6 (bsd)
+		/* conn_data holds the address in the native sockaddr layout */
+		memcpy(saddr, dev->conn_data, sizeof(saddr_storage));
+		if (saddr->sa_family != AF_INET
 #ifdef AF_INET6
-			saddr->sa_family = AF_INET6;
-			/* copy the address and the host dependent scope id */
-			memcpy(&saddr->sa_data[0], (uint8_t*)dev->conn_data+2, 26);
-#else
-			fprintf(stderr, "ERROR: Got an IPv6 address but this system doesn't support IPv6\n");
-			CDATA_FREE(cdata);
-			return NULL;
+		    && saddr->sa_family != AF_INET6
 #endif
-		}
-		else {
-			fprintf(stderr, "Unsupported address family 0x%02x\n", dev->conn_data[1]);
+		) {
+			fprintf(stderr, "Unsupported address family 0x%02x\n", saddr->sa_family);
 			CDATA_FREE(cdata);
 			return NULL;
 		}
@@ -172,8 +170,8 @@ static void *acceptor_thread(void *arg)
 	} else {
 		fd_set fds;
 		FD_ZERO(&fds);
-		FD_SET(cdata->fd, &fds);
-		FD_SET(cdata->sfd, &fds);
+		FD_SET_FD(cdata->fd, &fds);
+		FD_SET_FD(cdata->sfd, &fds);
 		int maxfd = cdata->fd > cdata->sfd ? cdata->fd : cdata->sfd;
 
 		while (1) {
@@ -424,7 +422,7 @@ int main(int argc, char **argv)
 		int flags = fcntl(listen_sock[i].fd, F_GETFL, 0);
 		fcntl(listen_sock[i].fd, F_SETFL, flags | O_NONBLOCK);
 #endif
-		FD_SET(listen_sock[i].fd, &fds);
+		FD_SET_FD(listen_sock[i].fd, &fds);
 	}
 
 	// main loop

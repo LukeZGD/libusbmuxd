@@ -32,7 +32,11 @@
 #ifdef LIBUSBMUXD_STATIC
   #define USBMUXD_API
 #elif defined(_WIN32)
-  #define USBMUXD_API __declspec( dllexport )
+  #ifdef DLL_EXPORT
+    #define USBMUXD_API __declspec( dllexport )
+  #else
+    #define USBMUXD_API
+  #endif
 #else
   #if __GNUC__ >= 4
     #define USBMUXD_API __attribute__((visibility("default")))
@@ -73,13 +77,16 @@ extern int _NSGetExecutablePath(char* buf, uint32_t* bufsize);
 
 #ifdef HAVE_INOTIFY
 #include <sys/inotify.h>
-#include <sys/select.h>
+#include <poll.h>
+#include <fcntl.h>
 #include <pthread.h>
 #define EVENT_SIZE  (sizeof (struct inotify_event))
 #define EVENT_BUF_LEN (1024 * (EVENT_SIZE + 16))
 #define USBMUXD_DIRNAME "/var/run"
 #define USBMUXD_SOCKET_NAME "usbmuxd"
 static int use_inotify = 1;
+/* self-pipe used to wake up the inotify wait when the device monitor is stopped */
+static int inotify_wake_fd[2] = {-1, -1};
 #endif /* HAVE_INOTIFY */
 
 #ifndef HAVE_STPNCPY
@@ -244,6 +251,43 @@ static void sanitize_udid(usbmuxd_device_info_t *devinfo)
 	}
 }
 
+/**
+ * usbmuxd (Apple's, also when reached remotely) reports network addresses as
+ * BSD sockaddr: [sa_len][sa_family][...]. Convert it in place to the native
+ * layout so that conn_data can be used as a struct sockaddr on every platform.
+ */
+static void convert_network_addr(uint8_t *conn_data)
+{
+#ifdef __APPLE__
+	/* same layout and family values as on the wire */
+	(void)conn_data;
+#else
+	int family;
+
+	switch (conn_data[1]) {
+	case 0x02: /* AF_INET (macOS) */
+		family = AF_INET;
+		break;
+#ifdef AF_INET6
+	case 0x1E: /* AF_INET6 (macOS) */
+		family = AF_INET6;
+		break;
+#endif
+	default:
+		memset(conn_data, 0, 2);
+		return;
+	}
+#if defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+	/* BSD layout, only the family value differs */
+	conn_data[1] = (uint8_t)family;
+#else
+	/* 16-bit sa_family; everything after the 2-byte header has the same layout */
+	uint16_t fam16 = (uint16_t)family;
+	memcpy(conn_data, &fam16, sizeof(fam16));
+#endif
+#endif
+}
+
 static usbmuxd_device_info_t *device_info_from_plist(plist_t props)
 {
 	usbmuxd_device_info_t* devinfo = NULL;
@@ -317,6 +361,10 @@ static usbmuxd_device_info_t *device_info_from_plist(plist_t props)
 		devinfo = NULL;
 	}
 
+	if (devinfo && devinfo->conn_type == CONNECTION_TYPE_NETWORK) {
+		convert_network_addr(devinfo->conn_data);
+	}
+
 	return devinfo;
 }
 
@@ -364,9 +412,18 @@ static int receive_packet(int sfd, struct usbmuxd_header *header, void **payload
 		return recv_len;
 	}
 
+	if (hdr.length < sizeof(hdr)) {
+		LIBUSBMUXD_DEBUG(1, "%s: Invalid packet length %u\n", __func__, hdr.length);
+		return -EBADMSG;
+	}
+
 	uint32_t payload_size = hdr.length - sizeof(hdr);
 	if (payload_size > 0) {
 		payload_loc = (char*)malloc(payload_size);
+		if (!payload_loc) {
+			LIBUSBMUXD_ERROR("%s: Out of memory while allocating payload of size %u\n", __func__, payload_size);
+			return -ENOMEM;
+		}
 		uint32_t rsize = 0;
 		do {
 			int res = socket_receive_timeout(sfd, payload_loc + rsize, payload_size - rsize, 0, DEFAULT_TIMEOUT);
@@ -473,10 +530,21 @@ static int receive_packet(int sfd, struct usbmuxd_header *header, void **payload
 		}
 		plist_free(plist);
 	} else if (hdr.message == MESSAGE_DEVICE_ADD) {
+		if (payload_size < sizeof(struct usbmuxd_device_record)) {
+			LIBUSBMUXD_DEBUG(1, "%s: Device record payload too small (%u bytes)\n", __func__, payload_size);
+			free(payload_loc);
+			return -EBADMSG;
+		}
 		usbmuxd_device_info_t *devinfo = device_info_from_device_record((struct usbmuxd_device_record*)payload_loc);
 		free(payload_loc);
 		*payload = devinfo;
 	} else {
+		/* all other binary replies carry at least a 32-bit value */
+		if (payload_size < sizeof(uint32_t)) {
+			LIBUSBMUXD_DEBUG(1, "%s: Payload of message %u too small (%u bytes)\n", __func__, hdr.message, payload_size);
+			free(payload_loc);
+			return -EBADMSG;
+		}
 		*payload = payload_loc;
 	}
 
@@ -660,7 +728,7 @@ static void get_bundle_id()
 
 static void get_prog_name()
 {
-#if defined(__APPLE__) || defined(__FreeBSD__)
+#if defined (HAVE_GETPROGNAME)
 	const char *pname = getprogname();
 	if (pname) {
 		prog_name = strdup(pname);
@@ -884,30 +952,6 @@ static int usbmuxd_listen_poll()
 }
 
 #ifdef HAVE_INOTIFY
-#ifndef HAVE_PSELECT
-static int pselect(int nfds, fd_set *readfds, fd_set *writefds, fd_set *exceptfds, const struct timespec *timeout, const sigset_t *sigmask)
-{
-	int ready;
-	struct timeval tv;
-	struct timeval *p_timeout;
-	sigset_t origmask;
-
-	if (timeout) {
-		tv.tv_sec = timeout->tv_sec;
-		tv.tv_usec = timeout->tv_nsec / 1000;
-		p_timeout = &tv;
-	} else {
-		p_timeout = NULL;
-	}
-
-	pthread_sigmask(SIG_SETMASK, sigmask, &origmask);
-	ready = select(nfds, readfds, writefds, exceptfds, p_timeout);
-	pthread_sigmask(SIG_SETMASK, &origmask, NULL);
-
-	return ready;
-}
-#endif
-
 static int usbmuxd_listen_inotify()
 {
 	int inot_fd;
@@ -938,18 +982,31 @@ static int usbmuxd_listen_inotify()
 	}
 
 	while (1) {
-		fd_set rfds;
-		struct timespec tv = {1, 0};
+		struct pollfd pfds[2];
+		nfds_t nfds = 1;
 
-		FD_ZERO(&rfds);
-		FD_SET(inot_fd, &rfds);
-		int r = pselect(inot_fd+1, &rfds, NULL, NULL, &tv, NULL);
+		/* use poll() rather than select(): in a process with many open
+		 * descriptors inot_fd can be >= FD_SETSIZE, and FD_SET() on it
+		 * is undefined behaviour (glibc's fortify check aborts) */
+		pfds[0].fd = inot_fd;
+		pfds[0].events = POLLIN;
+		pfds[0].revents = 0;
+		if (inotify_wake_fd[0] >= 0) {
+			pfds[1].fd = inotify_wake_fd[0];
+			pfds[1].events = POLLIN;
+			pfds[1].revents = 0;
+			nfds = 2;
+		}
+		int r = poll(pfds, nfds, -1);
 		if (r < 0) {
+			if (errno == EINTR && !cancelling) {
+				continue;
+			}
 			break;
 		}
 
-		if (r == 0) {
-			continue;
+		if (nfds == 2 && (pfds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
+			break;
 		}
 
 		ssize_t len, i;
@@ -1120,16 +1177,24 @@ static void device_monitor_cleanup(void* data)
  */
 static void *device_monitor(void *data)
 {
-	running = 1;
 	collection_init(&devices);
-	cancelling = 0;
 
 #ifdef HAVE_THREAD_CLEANUP
 	thread_cleanup_push(device_monitor_cleanup, NULL);
 #endif
 	do {
 
-		listenfd = usbmuxd_listen();
+		int sfd = usbmuxd_listen();
+		mutex_lock(&listener_mutex);
+		if (cancelling) {
+			mutex_unlock(&listener_mutex);
+			if (sfd >= 0) {
+				socket_close(sfd);
+			}
+			break;
+		}
+		listenfd = sfd;
+		mutex_unlock(&listener_mutex);
 		if (listenfd < 0) {
 			continue;
 		}
@@ -1184,6 +1249,16 @@ int usbmuxd_events_subscribe(usbmuxd_subscription_context_t *context, usbmuxd_ev
 	collection_add(&listeners, *context);
 
 	if (devmon == THREAD_T_NULL || !thread_alive(devmon)) {
+		running = 1;
+		cancelling = 0;
+#ifdef HAVE_INOTIFY
+		if (inotify_wake_fd[0] < 0 && pipe(inotify_wake_fd) != 0) {
+			inotify_wake_fd[0] = inotify_wake_fd[1] = -1;
+		} else {
+			fcntl(inotify_wake_fd[0], F_SETFD, FD_CLOEXEC);
+			fcntl(inotify_wake_fd[1], F_SETFD, FD_CLOEXEC);
+		}
+#endif
 		mutex_unlock(&listener_mutex);
 		int res = thread_new(&devmon, device_monitor, NULL);
 		if (res != 0) {
@@ -1233,19 +1308,36 @@ int usbmuxd_events_unsubscribe(usbmuxd_subscription_context_t context)
 
 	if (num == 0) {
 		int res = 0;
+		mutex_lock(&listener_mutex);
 		cancelling = 1;
-		socket_shutdown(listenfd, SHUT_RDWR);
+		running = 0;
+		if (listenfd >= 0) {
+			socket_shutdown(listenfd, SHUT_RDWR);
+		}
+#ifdef HAVE_INOTIFY
+		if (inotify_wake_fd[1] >= 0) {
+			char c = 0;
+			if (write(inotify_wake_fd[1], &c, 1) < 0) {
+				LIBUSBMUXD_DEBUG(1, "%s: Failed to wake up device monitor\n", __func__);
+			}
+		}
+#endif
+		mutex_unlock(&listener_mutex);
 		if (thread_alive(devmon)) {
 			if (thread_cancel(devmon) < 0) {
 				running = 0;
 			}
-#if defined(HAVE_INOTIFY) && !defined(HAVE_PTHREAD_CANCEL)
-			pthread_kill(devmon, SIGINT);
-#endif
 			res = thread_join(devmon);
 			thread_free(devmon);
 			devmon = THREAD_T_NULL;
 		}
+#ifdef HAVE_INOTIFY
+		if (inotify_wake_fd[0] >= 0) {
+			close(inotify_wake_fd[0]);
+			close(inotify_wake_fd[1]);
+			inotify_wake_fd[0] = inotify_wake_fd[1] = -1;
+		}
+#endif
 		if ((res != 0) && (res != ESRCH)) {
 			ret = res;
 		}

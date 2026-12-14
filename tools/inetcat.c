@@ -50,6 +50,13 @@
 #include <signal.h>
 #endif
 
+/* avoid -Wsign-compare: FD_SET compares against SOCKET (unsigned) on Windows */
+#ifdef _WIN32
+#define FD_SET_FD(fd, set) FD_SET((SOCKET)(fd), (set))
+#else
+#define FD_SET_FD(fd, set) FD_SET((fd), (set))
+#endif
+
 #ifdef _MSC_VER
 #include <basetsd.h>
 typedef SSIZE_T ssize_t;
@@ -224,25 +231,16 @@ int main(int argc, char **argv)
 
     int devfd = -1;
     if (dev->conn_type == CONNECTION_TYPE_NETWORK) {
-        unsigned char saddr_[32];
-        memset(saddr_, '\0', sizeof(saddr_));
-        struct sockaddr* saddr = (struct sockaddr*)&saddr_[0];
-        if (dev->conn_data[1] == 0x02) { // AF_INET
-            saddr->sa_family = AF_INET;
-            memcpy(&saddr->sa_data[0], (uint8_t*)dev->conn_data+2, 14);
-        }
-        else if (dev->conn_data[1] == 0x1E) { //AF_INET6 (bsd)
+        struct sockaddr_storage saddr_storage;
+        struct sockaddr* saddr = (struct sockaddr*)&saddr_storage;
+        /* conn_data holds the address in the native sockaddr layout */
+        memcpy(saddr, dev->conn_data, sizeof(saddr_storage));
+        if (saddr->sa_family != AF_INET
 #ifdef AF_INET6
-            saddr->sa_family = AF_INET6;
-            memcpy(&saddr->sa_data[0], (uint8_t*)dev->conn_data+2, 26);
-#else
-            fprintf(stderr, "ERROR: Got an IPv6 address but this system doesn't support IPv6\n");
-            free(dev_list);
-            return 1;
+            && saddr->sa_family != AF_INET6
 #endif
-        }
-        else {
-            fprintf(stderr, "Unsupported address family 0x%02x\n", dev->conn_data[1]);
+        ) {
+            fprintf(stderr, "Unsupported address family 0x%02x\n", saddr->sa_family);
             free(dev_list);
             return 1;
         }
@@ -267,7 +265,7 @@ int main(int argc, char **argv)
     fd_set fds;
     FD_ZERO(&fds);
     FD_SET(STDIN_FILENO, &fds);
-    FD_SET(devfd, &fds);
+    FD_SET_FD(devfd, &fds);
 
     int ret = 0;
     uint8_t buf[4096];
